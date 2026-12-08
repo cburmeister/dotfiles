@@ -78,22 +78,32 @@ until_reset() {   # until_reset <epoch> -> "37m" / "2h30" / "1d4h" / ""
 # Per-model weekly limit (the footer's "N% of your Fable 5 limit"). Not in the statusline
 # payload, so ask the same endpoint /usage uses, with the OAuth token Claude Code keeps in
 # the Keychain. A render never waits on the network: it shows whatever the cache holds and
-# refreshes in the background. The touch is the debounce - one refresher per 60s window,
-# however many sessions render meanwhile. STATUSLINE_NO_USAGE=1 skips it all (tests).
+# refreshes in the background. The touch is the debounce - one refresher per 5-minute
+# window, however many sessions render meanwhile; the endpoint 429s when polled harder.
+# STATUSLINE_NO_USAGE=1 skips it all (tests).
+# A session started with CLAUDE_CONFIG_DIR (claude2) is a different account: its login is
+# the Keychain item suffixed with the first 8 hex of sha256(config dir), and it gets its
+# own cache, or it would show the main account's numbers.
+acct=""
+[ -n "$CLAUDE_CONFIG_DIR" ] && acct="-$(printf '%s' "$CLAUDE_CONFIG_DIR" | shasum -a 256 | cut -c1-8)"
 refresh_usage() {   # replace the cache; any failure leaves the old one in place
   local cache=$1 tok tmp
-  tok=$(security find-generic-password -s 'Claude Code-credentials' -w 2>/dev/null | jq -r '.claudeAiOauth.accessToken // empty') || return 0
+  tok=$(security find-generic-password -s "Claude Code-credentials$acct" -w 2>/dev/null | jq -r '.claudeAiOauth.accessToken // empty') || return 0
   [ -n "$tok" ] || return 0
   tmp=$(mktemp "$cache.XXXXXX" 2>/dev/null) || return 0
+  # Only a body that carries limits replaces the cache. The endpoint 429s under load and
+  # answers with {"error": ...}; keeping that would blank the indicator until the next
+  # good fetch, and an expired cache is better than a poisoned one.
   if curl -sS -m 5 -H "Authorization: Bearer $tok" -H 'anthropic-beta: oauth-2025-04-20' \
-       https://api.anthropic.com/api/oauth/usage -o "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+       https://api.anthropic.com/api/oauth/usage -o "$tmp" 2>/dev/null \
+     && jq -e '(.error | not) and ((.limits? // (to_entries | map(select(.key | startswith("seven_day_")))) | length) > 0)' "$tmp" >/dev/null 2>&1; then
     mv "$tmp" "$cache"
   else rm -f "$tmp"; fi
 }
 model_usage() {
   [ -n "$model" ] && [ -z "$STATUSLINE_NO_USAGE" ] || return 0
-  local cache="${TMPDIR:-/tmp}/claude-statusline-usage.json" full word
-  if [ "$(( $(date +%s) - $(stat -f %m "$cache" 2>/dev/null || echo 0) ))" -gt 60 ]; then
+  local cache="${TMPDIR:-/tmp}/claude-statusline-usage$acct.json" full word
+  if [ "$(( $(date +%s) - $(stat -f %m "$cache" 2>/dev/null || echo 0) ))" -gt 300 ]; then
     touch "$cache"; refresh_usage "$cache" >/dev/null 2>&1 &
   fi
   [ -s "$cache" ] || return 0
