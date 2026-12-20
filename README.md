@@ -40,3 +40,18 @@ Add this to `~/.claude/settings.json`:
   "theme": "custom:catppuccin-mocha"
 }
 ```
+
+## Disk space
+
+`disk-guard` removes old build caches once a week: unused pre-commit repos, the
+uv and npm caches when they are over 10 GB, Cargo output folders (`target*`)
+with no change in 14 days, unused Docker images more than 14 days old and all
+Docker build cache. Docker containers and volumes stay. The comment at the top
+of the script has the details. Put it on your `PATH` and install its launchd
+job:
+```bash
+stow --no-folding -t $HOME macos && disk-guard install
+```
+
+The install also runs it once, right away. Run the install again after you move
+the repo. The log is `~/Library/Logs/disk-guard.log`.
