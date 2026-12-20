@@ -1,0 +1,137 @@
+#!/bin/bash
+# disk-guard: remove old build caches once a week.
+#
+#   disk-guard clean     remove old caches now
+#   disk-guard weekly    clean when the last clean is 7 or more days old
+#   disk-guard install   run "weekly" from launchd when the job loads (at
+#                        login and at install) and each day at 10:00
+#
+# "clean" removes:
+# - Unused pre-commit repos. Skipped while a pre-commit process runs,
+#   because "pre-commit gc" waits for its lock with no limit.
+# - The whole uv or npm cache when it is over DISK_GUARD_CACHE_GB. Neither
+#   tool can remove only the old versions. The uv cache is skipped while
+#   a uv process runs: "uv cache clean" waits for it, then fails.
+# - Cargo output folders below DISK_GUARD_SRC with no change in 14 days.
+#   A folder counts when its name starts with "target" and Cargo wrote
+#   its CACHEDIR.TAG, so a source folder that is named "target" stays.
+# - Unused Docker images more than 14 days old, and all Docker build
+#   cache. With the containerd image store, the age counts from when the
+#   image was pulled or built on this Mac. Containers and volumes stay.
+#   When Docker is not running, the clean is not recorded, and the next
+#   run tries again.
+#
+# Settings: DISK_GUARD_CACHE_GB (default 10), DISK_GUARD_SRC (default
+# ~/src). Log: ~/Library/Logs/disk-guard.log when launchd runs it.
+set -u
+
+PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+cache_gb=${DISK_GUARD_CACHE_GB:-10}
+src=${DISK_GUARD_SRC:-$HOME/src}
+stamp=$HOME/Library/Caches/disk-guard.last-clean
+label=local.disk-guard
+
+log() { echo "$(date '+%F %T') $*"; }
+
+# run <command>...: log the command, its last 5 lines of output, and a
+# failed exit.
+run() {
+  local s
+  log "$*"
+  "$@" 2>&1 | tail -n 5
+  s=${PIPESTATUS[0]}
+  [ "$s" = 0 ] || log "exit $s: $1"
+}
+
+# empty_if_big <folder> <command>...: run the command when the folder is
+# over DISK_GUARD_CACHE_GB.
+empty_if_big() {
+  local kb
+  kb=$(du -sk "$1" 2>/dev/null | cut -f 1)
+  shift
+  if [ "${kb:-0}" -gt $((cache_gb * 1048576)) ]; then run "$@"; fi
+}
+
+clean() {
+  local start
+  start=$(date +%Y%m%d%H%M.%S)
+  cd "$HOME" || exit 1
+  # The pre-commit program or its Python module, not any process that
+  # has the word in its arguments (git -c hook.pre-commit.enabled=...).
+  if pgrep -qf '(^|/)pre-commit( |$)|pre_commit'; then
+    log "pre-commit is running: pre-commit gc is skipped"
+  elif command -v pre-commit >/dev/null; then
+    run pre-commit gc
+  fi
+  if pgrep -qx 'uvx?'; then
+    log "uv is running: the uv cache is skipped"
+  elif command -v uv >/dev/null; then
+    empty_if_big "$(uv cache dir)" uv cache clean
+  fi
+  command -v npm >/dev/null &&
+    empty_if_big "$(npm config get cache)/_cacache" npm cache clean --force
+  find "$src" \( -name node_modules -o -name .git \) -prune -o \
+    -name 'target*' -type d -exec grep -qs cargo {}/CACHEDIR.TAG \; \
+    -print -prune 2>/dev/null |
+    while IFS= read -r t; do
+      [ -z "$(find "$t" -mtime -14 -print -quit)" ] || continue
+      log "remove $(du -sh "$t" | cut -f 1) $t"
+      rm -rf "$t"
+    done
+  if docker info >/dev/null 2>&1; then
+    run docker image prune -a -f --filter until=336h
+    run docker builder prune -a -f
+    # The start time: the next clean is due 7 days after this one started.
+    mkdir -p "${stamp%/*}" && touch -t "$start" "$stamp"
+  else
+    log "docker is not running: the next run tries again"
+  fi
+}
+
+install_agent() {
+  local self plist
+  self=$(cd "$(dirname "$0")" && pwd)/$(basename "$0")
+  plist=$HOME/Library/LaunchAgents/$label.plist
+  mkdir -p "${plist%/*}"
+  cat >"$plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>$label</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>$self</string>
+    <string>weekly</string>
+  </array>
+  <!-- When the job loads (login, install), and each day at 10:00. A run
+       missed during sleep fires on wake. -->
+  <key>RunAtLoad</key>
+  <true/>
+  <key>StartCalendarInterval</key>
+  <dict>
+    <key>Hour</key>
+    <integer>10</integer>
+    <key>Minute</key>
+    <integer>0</integer>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>$HOME/Library/Logs/disk-guard.log</string>
+  <key>StandardErrorPath</key>
+  <string>$HOME/Library/Logs/disk-guard.log</string>
+</dict>
+</plist>
+EOF
+  plutil -lint -s "$plist" || exit 1
+  launchctl bootout "gui/$(id -u)/$label" 2>/dev/null
+  launchctl bootstrap "gui/$(id -u)" "$plist" && log "installed $plist"
+}
+
+case "${1:-}" in
+  clean) clean ;;
+  weekly) [ -n "$(find "$stamp" -mtime -7 2>/dev/null)" ] || clean ;;
+  install) install_agent ;;
+  *) sed -n '2,7s/^# \{0,1\}//p' "$0" >&2; exit 2 ;;
+esac
