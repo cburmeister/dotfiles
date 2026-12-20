@@ -17,9 +17,24 @@ Configure individual packages with [stow](https://www.gnu.org/software/stow/):
 stow -t $HOME zsh
 ```
 
-Install `tmux` plugins with [tpack](https://github.com/tmuxpack/tpack). After stowing `tmux`, install them once:
+Install `tmux` plugins with [tpack](https://github.com/tmuxpack/tpack). After
+stowing `tmux`, install them once:
 ```bash
 tpack install
+```
+
+## macOS
+
+`macos` holds a launchd job, `com.local.KeyRemapping`, that maps Caps Lock to
+Left Control with `hidutil` at each login. Stow it with `--no-folding`, so that
+`~/Library/LaunchAgents` stays a real folder:
+```bash
+stow --no-folding -t $HOME macos
+```
+
+It takes effect at the next login. To check it:
+```bash
+hidutil property --get UserKeyMapping
 ```
 
 ## Claude Code
